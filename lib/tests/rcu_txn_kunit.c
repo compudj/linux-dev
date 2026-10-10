@@ -17,6 +17,7 @@
 #include <linux/irqflags.h>
 #include <linux/kthread.h>
 #include <linux/list_bl.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/panic.h>
 #include <linux/rcu_txn.h>
@@ -27,6 +28,7 @@
 #include <linux/sched/clock.h>
 #include <linux/sched/task.h>
 #include <linux/smp.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
@@ -2513,6 +2515,492 @@ static void rcu_txn_test_list_rcu_skipped(struct kunit *test)
 	list_expect(test, &head, keys, ARRAY_SIZE(keys));
 }
 
+/*
+ * A stress test.  One writer mutates a key-sorted list while several readers
+ * walk it forward and backward.  The readers count the loads that found a
+ * proxy.  With more than one CPU, the test requires that some did.  It does
+ * not show which step of a commit a reader met.  list_proxy_phases and
+ * list_del_phases are the witness for each step of a commit.
+ *
+ * The readers check two invariants.
+ *
+ * (1) Monotonicity, per direction.  The writer keeps the list sorted by key at
+ * all times.  So a forward walk must see strictly increasing keys, and a
+ * reverse walk strictly decreasing ones.  This also catches out-of-range keys
+ * and runaway walks.
+ *
+ * An insert or a delete re-points two edges, one forward and one backward.
+ * It is torn if a reader can see one edge changed and not the other.
+ * Invariant (1) cannot catch this.  Take an insert of X between P and Q that
+ * has published only its forward edge.  The forward ring is P -> X -> Q,
+ * still strictly increasing.  The reverse ring is Q -> P, still strictly
+ * decreasing.  Every torn state is sorted in each direction separately.
+ *
+ * (2) Cross-direction agreement.  This is where a torn publish shows.  After
+ * each step, the reader also loads the opposite link of the node it stepped
+ * to.  It compares the key of the node it finds with the key of the node it
+ * stepped from.  The second load is ordered after the first: it loads a slot
+ * of the node that the first one returned.  The head counts as the smallest
+ * key in a forward step, and as the largest key in a reverse step.
+ *
+ * What the reader requires depends on the phase.  There are three kinds of
+ * phases.
+ *
+ * Insert-only phase.  No node is deleted, so a reader stands on nodes of the
+ * list only.
+ *
+ *   - Take a forward step from P to Q.  The prev of Q is P, or a node inserted
+ *     between P and Q.  So its key is at least the key of P.
+ *   - Take a reverse step from X to P.  The next of P is X, or a node inserted
+ *     between P and X.  So its key is at most the key of X.
+ *
+ * These two checks catch a torn insert of Y between P and X:
+ *
+ *   - If the forward edge shows first, a reader steps forward from Y to X.
+ *     The prev of X is still P, whose key is smaller than the key of Y.
+ *     list_add_rcu() publishes the forward edge first.
+ *   - If the backward edge shows first, a reader steps back from Y to P.  The
+ *     next of P is still X, whose key is larger than the key of Y.
+ *
+ * Delete-only phase.  The two comparisons are the other way round.  A deleted
+ * node keeps its two links, and a reader may stand on it.  Its links no
+ * longer change.  A delete of E between A and B makes B the next of A, and A
+ * the prev of B, in one commit.  No link changes in another way.  So the next
+ * of a node only moves to a larger key, and its prev to a smaller key.
+ *
+ *   - Take a forward step from P to Q.  A delete made Q the next of P, or Q
+ *     was the next of P when the phase began.  P was then the prev of Q: the
+ *     delete set both links.  Since then, the prev of Q only moved to smaller
+ *     keys.  So its key is at most the key of P.  This holds for a deleted P
+ *     or Q as well.
+ *   - Take a reverse step from X to P.  A delete made P the prev of X, or P
+ *     was the prev of X when the phase began.  X was then the next of P.
+ *     Since then, the next of P only moved to larger keys.  So its key is at
+ *     least the key of X.
+ *
+ * These two checks catch a torn delete of Y between P and X:
+ *
+ *   - If the forward edge shows first, a reader steps forward from P to X.
+ *     The prev of X is still Y, whose key is larger than the key of P.
+ *   - If the backward edge shows first, a reader steps back from X to P.  The
+ *     next of P is still Y, whose key is smaller than the key of X.
+ *
+ * Mixed phase.  Inserts, deletes and replaces run at random.  None of the
+ * four checks holds, so the readers check invariant (1) only.  A torn replace
+ * is not caught.  Nor is a torn insert or a torn delete of this phase.
+ *
+ * What a run shows.  The four checks were tried against a writer that tears
+ * on purpose.  It publishes the two edges of an insert, or of a delete, with
+ * two stores, in either order.  That makes four cases.  With one microsecond
+ * between the two stores, the check meant for each case failed, 790 to 1010
+ * times per run (x86_64, KVM guest).  With nothing between the two stores,
+ * the tear is two instructions wide, and three of the four cases passed a
+ * run.  So the checks are sound.  But a tear that narrow would rarely show
+ * in one run of this test.
+ *
+ * Before the first operation of a phase, the writer publishes the kind of the
+ * phase.  Then it waits until every reader has acknowledged the phase.  A
+ * reader does so at the top of an iteration.  So the walks that checked for
+ * the previous phase are over.
+ */
+
+#define CONC_KEY_MAX		100		/* keys are 1..CONC_KEY_MAX */
+#define CONC_READERS		4
+#define CONC_STEP_LIMIT		(CONC_KEY_MAX + 8)	/* runaway-walk guard */
+#define CONC_ROUNDS		20
+#define CONC_MIXED_OPS		20000
+
+/* The kind of a phase: the low bits of struct conc::phase. */
+enum conc_kind {
+	CONC_MIXED,		/* invariant (1) only */
+	CONC_INSERT,		/* inserts only */
+	CONC_DELETE,		/* deletes only */
+	CONC_NR_KINDS
+};
+
+#define CONC_KIND_BITS		2
+#define CONC_KIND_MASK		((1UL << CONC_KIND_BITS) - 1)
+
+enum { CONC_FORWARD, CONC_REVERSE };
+
+struct cn {
+	struct rcu_txn_list_node node;
+	struct rcu_head rcu;
+	int key;
+};
+
+struct conc {
+	struct rcu_txn_list_head head;
+	unsigned long phase;	/* a count, then an enum conc_kind */
+	struct cn *live[CONC_KEY_MAX + 1];	/* the writer's: node per key */
+};
+
+struct conc_reader {
+	struct conc *conc;
+	struct task_struct *task;
+	long walks;
+	long proxies;		/* loads that found a proxy */
+	long violations;	/* invariant (1) */
+	/* Invariant (2), per kind of phase and per direction of the step. */
+	long cross_checks[CONC_NR_KINDS][2];
+	long cross_violations[CONC_NR_KINDS][2];
+	unsigned long ack;	/* the last phase seen: no older walk in flight */
+};
+
+/* Return the key of @node.  The head counts as @head_key. */
+static int conc_key(struct rcu_txn_list_head *head,
+		    struct rcu_txn_list_node *node, int head_key)
+{
+	if (node == &head->node)
+		return head_key;
+	return container_of(node, struct cn, node)->key;
+}
+
+/*
+ * Invariant (2), after a step from a node of key @from.  @other is the key
+ * found behind the node stepped to.  In an insert-only phase, a forward step
+ * requires @other >= @from, and a reverse step @other <= @from.  In a
+ * delete-only phase, it is the other way round.
+ */
+static void conc_cross_check(struct conc_reader *r, enum conc_kind kind,
+			     int dir, int from, int other)
+{
+	bool not_below = (kind == CONC_INSERT) == (dir == CONC_FORWARD);
+
+	if (kind == CONC_MIXED)
+		return;
+	r->cross_checks[kind][dir]++;
+	if (not_below ? other < from : other > from)
+		r->cross_violations[kind][dir]++;
+}
+
+/*
+ * Step forward or backward from @node, as rcu_txn_list_next_rcu() and
+ * rcu_txn_list_prev_rcu() do.  Count the loads that find a proxy.
+ */
+static struct rcu_txn_list_node *conc_next(struct conc_reader *r,
+					   struct rcu_txn_list_node *node)
+{
+	void *v = rcu_dereference(node->next);
+
+	if (rcu_txn_is_proxy(v, RCU_TXN_LIST_TAG))
+		r->proxies++;
+	return __rcu_txn_list_next_resolve(&node->next, v);
+}
+
+static struct rcu_txn_list_node *conc_prev(struct conc_reader *r,
+					   struct rcu_txn_list_node *node)
+{
+	void *v = rcu_dereference(node->prev);
+
+	if (rcu_txn_is_proxy(v, RCU_TXN_LIST_TAG))
+		r->proxies++;
+	return rcu_txn_resolve(rcu_txn_slot(&node->prev), v, RCU_TXN_LIST_TAG);
+}
+
+static int conc_reader_fn(void *arg)
+{
+	struct conc_reader *r = arg;
+	struct rcu_txn_list_head *head = &r->conc->head;
+
+	while (!kthread_should_stop()) {
+		/* Pairs with the writer's store-release of the phase. */
+		unsigned long phase = smp_load_acquire(&r->conc->phase);
+		enum conc_kind kind = phase & CONC_KIND_MASK;
+		struct rcu_txn_list_node *p;
+		int prev_key, steps;
+
+		/* Pairs with the writer's load-acquire of the ack. */
+		smp_store_release(&r->ack, phase);
+
+		/* Forward: strictly increasing keys, bounded. */
+		rcu_read_lock();
+		prev_key = 0;
+		steps = 0;
+		for (p = conc_next(r, &head->node); p != &head->node;
+		     p = conc_next(r, p)) {
+			int key = container_of(p, struct cn, node)->key;
+
+			if (key < 1 || key > CONC_KEY_MAX || key <= prev_key ||
+			    ++steps > CONC_STEP_LIMIT) {
+				r->violations++;
+				break;
+			}
+			conc_cross_check(r, kind, CONC_FORWARD, prev_key,
+					 conc_key(head, conc_prev(r, p), 0));
+			prev_key = key;
+		}
+		rcu_read_unlock();
+
+		/* Reverse: strictly decreasing keys, bounded. */
+		rcu_read_lock();
+		prev_key = CONC_KEY_MAX + 1;
+		steps = 0;
+		for (p = conc_prev(r, &head->node); p != &head->node;
+		     p = conc_prev(r, p)) {
+			int key = container_of(p, struct cn, node)->key;
+
+			if (key < 1 || key > CONC_KEY_MAX || key >= prev_key ||
+			    ++steps > CONC_STEP_LIMIT) {
+				r->violations++;
+				break;
+			}
+			conc_cross_check(r, kind, CONC_REVERSE, prev_key,
+					 conc_key(head, conc_next(r, p),
+						  CONC_KEY_MAX + 1));
+			prev_key = key;
+		}
+		rcu_read_unlock();
+
+		r->walks += 2;
+		cond_resched();
+	}
+	return 0;
+}
+
+/* Insert @key, keeping the list sorted.  Returns false if it cannot. */
+static bool conc_insert(struct conc *c, int key)
+{
+	struct rcu_txn_list_node *succ = &c->head.node;	/* default: last */
+	struct cn *n = kmalloc(sizeof(*n), GFP_KERNEL);
+	int i;
+
+	if (!n)
+		return false;
+	n->key = key;
+	for (i = key + 1; i <= CONC_KEY_MAX; i++) {
+		if (c->live[i]) {
+			succ = &c->live[i]->node;
+			break;
+		}
+	}
+	rcu_txn_list_add_before_rcu(&n->node, succ);
+	c->live[key] = n;
+	return true;
+}
+
+static void conc_del(struct conc *c, int key)
+{
+	struct cn *n = c->live[key];
+
+	rcu_txn_list_del_rcu(&n->node);
+	c->live[key] = NULL;
+	kfree_rcu(n, rcu);
+}
+
+/* Replace the node of @key by a new one of the same key: order is kept. */
+static bool conc_replace(struct conc *c, int key)
+{
+	struct cn *old = c->live[key];
+	struct cn *n = kmalloc(sizeof(*n), GFP_KERNEL);
+
+	if (!n)
+		return false;
+	n->key = key;
+	rcu_txn_list_replace_rcu(&old->node, &n->node);
+	c->live[key] = n;
+	kfree_rcu(old, rcu);
+	return true;
+}
+
+/*
+ * Stop the readers.  A failed assertion in the writer ends the test and frees
+ * the data the readers walk.  This runs as a KUnit action, so it stops them
+ * before that.
+ */
+static void conc_stop_readers(void *arg)
+{
+	struct conc_reader *readers = arg;
+	int i;
+
+	for (i = 0; i < CONC_READERS; i++)
+		if (readers[i].task)
+			kthread_stop(readers[i].task);
+}
+
+/*
+ * Start a phase of @kind.  Return once every reader has acknowledged it: see
+ * the comment above.
+ */
+static void conc_start_phase(struct conc *c, struct conc_reader *readers,
+			     enum conc_kind kind)
+{
+	unsigned long phase;
+	int i;
+
+	phase = ((c->phase >> CONC_KIND_BITS) + 1) << CONC_KIND_BITS | kind;
+	/* Pairs with the readers' load-acquire of the phase. */
+	smp_store_release(&c->phase, phase);
+	for (i = 0; i < CONC_READERS; i++) {
+		if (!readers[i].task)
+			continue;
+		/* Pairs with the reader's store-release of its ack. */
+		while (smp_load_acquire(&readers[i].ack) != phase)
+			schedule_timeout_uninterruptible(1);
+	}
+}
+
+/* Put the keys in @order, at random. */
+static void conc_shuffle(int *order, u32 *rng)
+{
+	int i, other;
+
+	for (i = 0; i < CONC_KEY_MAX; i++)
+		order[i] = i + 1;
+	for (i = CONC_KEY_MAX - 1; i > 0; i--) {
+		*rng ^= *rng << 13; *rng ^= *rng >> 17; *rng ^= *rng << 5;
+		other = *rng % (i + 1);
+		swap(order[i], order[other]);
+	}
+}
+
+/*
+ * Let the readers walk in the middle of a phase.  On one CPU they only run in
+ * this phase if the writer sleeps in it.
+ */
+static void conc_let_readers_run(int i)
+{
+	if (i == CONC_KEY_MAX / 2)
+		schedule_timeout_uninterruptible(1);
+	else
+		cond_resched();
+}
+
+static void rcu_txn_test_list_concurrent(struct kunit *test)
+{
+	static const char * const kind_name[] = {
+		[CONC_INSERT] = "insert-only",
+		[CONC_DELETE] = "delete-only",
+	};
+	struct conc_reader *readers;
+	long walks = 0, proxies = 0, violations = 0;
+	long cross_checks[CONC_NR_KINDS][2] = { };
+	long cross_violations[CONC_NR_KINDS][2] = { };
+	unsigned long steals = __rcu_txn_local_steals();
+	u32 rng = 2463534242u;
+	bool ok = true;
+	struct conc *c;
+	int i, key, round, kind, dir;
+
+	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	readers = kunit_kcalloc(test, CONC_READERS, sizeof(*readers),
+				GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, readers);
+	rcu_txn_list_init(&c->head);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, conc_stop_readers,
+							readers), 0);
+
+	for (i = 0; i < CONC_READERS; i++) {
+		readers[i].conc = c;
+		readers[i].task = kthread_run(conc_reader_fn, &readers[i],
+					      "rcu_txn_reader/%d", i);
+		if (IS_ERR(readers[i].task)) {
+			readers[i].task = NULL;
+			ok = false;
+		}
+	}
+
+	/*
+	 * Each round has an insert-only phase, then a delete-only phase.  The
+	 * first one fills the list one key at a time.  The second one empties
+	 * it.  Both run in a random order of the keys.  The readers
+	 * cross-check against these concurrent operations.
+	 */
+	for (round = 0; ok && round < CONC_ROUNDS; round++) {
+		int order[CONC_KEY_MAX];
+
+		conc_shuffle(order, &rng);
+		conc_start_phase(c, readers, CONC_INSERT);
+		for (i = 0; ok && i < CONC_KEY_MAX; i++) {
+			ok = conc_insert(c, order[i]);
+			conc_let_readers_run(i);
+		}
+
+		conc_shuffle(order, &rng);
+		conc_start_phase(c, readers, CONC_DELETE);
+		for (i = 0; ok && i < CONC_KEY_MAX; i++) {
+			conc_del(c, order[i]);
+			conc_let_readers_run(i);
+		}
+	}
+
+	/* Then inserts, deletes and replaces, at random. */
+	conc_start_phase(c, readers, CONC_MIXED);
+	for (i = 0; ok && i < CONC_MIXED_OPS; i++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+		key = 1 + rng % CONC_KEY_MAX;
+
+		if (!c->live[key])
+			ok = conc_insert(c, key);
+		else if (!(rng & 0x300))
+			ok = conc_replace(c, key);
+		else
+			conc_del(c, key);
+		cond_resched();
+	}
+
+	kunit_release_action(test, conc_stop_readers, readers);
+	for (i = 0; i < CONC_READERS; i++) {
+		walks += readers[i].walks;
+		proxies += readers[i].proxies;
+		violations += readers[i].violations;
+		for (kind = CONC_INSERT; kind <= CONC_DELETE; kind++) {
+			for (dir = 0; dir < 2; dir++) {
+				cross_checks[kind][dir] +=
+					readers[i].cross_checks[kind][dir];
+				cross_violations[kind][dir] +=
+					readers[i].cross_violations[kind][dir];
+			}
+		}
+	}
+	/*
+	 * The readers are stopped, and nothing walks the list again.  So free
+	 * the leftover nodes without unlinking them and without a grace period.
+	 */
+	for (key = 1; key <= CONC_KEY_MAX; key++) {
+		kfree(c->live[key]);
+		c->live[key] = NULL;
+	}
+
+	/*
+	 * The writer may run more operations within a grace period than its
+	 * pool holds.  It then steals, and the readers also run against
+	 * descriptors that are reused without a grace period.  The test
+	 * prints the number of steals.  It does not require one.
+	 */
+	kunit_info(test, "%ld walks, %ld loads through a proxy, %lu steals\n",
+		   walks, proxies, __rcu_txn_local_steals() - steals);
+	KUNIT_EXPECT_TRUE(test, ok);
+	KUNIT_EXPECT_GT(test, walks, 0);
+	/*
+	 * Some reader met a commit in flight.  On one CPU, none can.  A local
+	 * transaction keeps preemption disabled until its commit returns.
+	 */
+	if (num_online_cpus() > 1)
+		KUNIT_EXPECT_GT(test, proxies, 0);
+	/* Forward and reverse walks stayed sorted. */
+	KUNIT_EXPECT_EQ(test, violations, 0);
+	/*
+	 * No cross-check failed.  The cross-checks cover the inserts of the
+	 * insert-only phases and the deletes of the delete-only phases, in
+	 * both orders of their two edges.  See "What a run shows" above for
+	 * what a clean run proves.
+	 */
+	for (kind = CONC_INSERT; kind <= CONC_DELETE; kind++) {
+		kunit_info(test,
+			   "%s: %ld forward and %ld reverse cross-direction checks, %ld and %ld violations\n",
+			   kind_name[kind], cross_checks[kind][CONC_FORWARD],
+			   cross_checks[kind][CONC_REVERSE],
+			   cross_violations[kind][CONC_FORWARD],
+			   cross_violations[kind][CONC_REVERSE]);
+		for (dir = 0; dir < 2; dir++) {
+			KUNIT_EXPECT_GT(test, cross_checks[kind][dir], 0);
+			KUNIT_EXPECT_EQ(test, cross_violations[kind][dir], 0);
+		}
+	}
+}
+
 /* Expect no new report since @tainted and @locks were sampled. */
 static void expect_no_report(struct kunit *test, bool tainted, int locks)
 {
@@ -4978,6 +5466,7 @@ static struct kunit_case rcu_txn_test_cases[] = {
 	KUNIT_CASE(rcu_txn_test_list_zeroed_skipped),
 	KUNIT_CASE(rcu_txn_test_list_ghost_anchor),
 	KUNIT_CASE(rcu_txn_test_list_rcu_skipped),
+	KUNIT_CASE_SLOW(rcu_txn_test_list_concurrent),
 	KUNIT_CASE(rcu_txn_test_commit_atomic),
 	KUNIT_CASE(rcu_txn_test_resolve_nest),
 	KUNIT_CASE(rcu_txn_test_resolve_wait),
