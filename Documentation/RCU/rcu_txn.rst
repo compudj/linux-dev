@@ -283,6 +283,17 @@ exclusion, such as ``lockdep_is_held()`` of its lock.  This works as with
 	bug of the caller leaves it without a descriptor.  It then reports
 	through ``CHECK_DATA_CORRUPTION()`` and leaves the list unchanged.
 
+Samples
+=======
+
+``samples/rcu_txn/`` holds a cache.  A hash table of ``rcu_txn_hlist``
+buckets finds its entries by key.  An ``rcu_txn_list`` keeps the same
+entries, newest first.  An eviction gives a second chance to the entries
+that a lookup marked.  Lookups run under RCU alone.
+Each change is one transaction over both structures.
+``rcu_txn_cache_mutex`` excludes its writers with a single mutex.
+``CONFIG_SAMPLE_RCU_TXN`` builds it.
+
 Debugging
 =========
 
