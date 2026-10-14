@@ -290,9 +290,17 @@ Samples
 buckets finds its entries by key.  An ``rcu_txn_list`` keeps the same
 entries, newest first.  An eviction gives a second chance to the entries
 that a lookup marked.  Lookups run under RCU alone.
-Each change is one transaction over both structures.
-``rcu_txn_cache_mutex`` excludes its writers with a single mutex.
-``CONFIG_SAMPLE_RCU_TXN`` builds it.
+
+``rcu_txn_cache_mutex`` excludes its writers with a single mutex.  Each
+change is one transaction over both structures.
+
+``rcu_txn_cache_node_lock`` gives every node a spinlock instead.  So writers
+of entries far apart run in parallel.  Each of its operations is a local
+transaction.
+
+The comment at the top of each file describes the sample.
+
+``CONFIG_SAMPLE_RCU_TXN`` builds both.
 
 Debugging
 =========
