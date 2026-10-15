@@ -1,0 +1,65 @@
+C RCU-txn+install+once-install
+
+(*
+ * Result: Sometimes DATARACE
+ *
+ * Without the store-release of the install, a reader can find the proxy
+ * before the record it points at is written.  herd7 also reports a data
+ * race between the writer's plain stores to the record and the reader.
+ *
+ * Error injection into RCU-txn+install.  The rest is the same.
+ *)
+
+{
+int junk = 9;
+int sel = 2;
+int *rg = &junk;
+int *ro = &junk;
+int *rn = &junk;
+int o = 1;
+int n = 1;
+int *a = &o;
+}
+
+P0(int **a, int **rg, int **ro, int **rn, int *sel, int *o, int *n)
+{
+	*sel = 0;			// __rcu_txn_group_init()
+	*ro = o;			// __rcu_txn_record_set()
+	*rn = n;
+	*rg = sel;			// __rcu_txn_record_install(): r->group,
+	WRITE_ONCE(*a, rg);		// then the proxy, unordered
+}
+
+P1(int **a, int **rg, int **ro, int **rn, struct srcu_struct *s)
+{
+	int *v;
+	int *r0;
+	int *r1;
+	int r2;
+	int *t;
+	int idx;
+
+	rcu_read_lock();
+	v = rcu_dereference(*a);
+	if (v == rg) {			// a proxy
+		idx = srcu_read_lock(s);	// enter the resolve section
+		r0 = smp_load_acquire(a);	// load the slot again
+		if (r0 == rg) {
+			r1 = READ_ONCE(*r0);	// proxy->group
+			r2 = smp_load_acquire(r1);	// group->selector
+			if (r2) {
+				t = *rn;	// proxy->ptr[1]
+			} else {
+				t = *ro;	// proxy->ptr[0]
+			}
+		} else {
+			t = r0;
+		}
+		srcu_read_unlock(s, idx);	// leave it
+	} else {
+		t = v;
+	}
+	rcu_read_unlock();
+}
+
+exists (1:r0=rg /\ (1:r1=junk \/ 1:r2=2 \/ 1:t=junk))

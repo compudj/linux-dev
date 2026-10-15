@@ -43,6 +43,8 @@
  * interrupts, so the wait may run with interrupts disabled, or under a raw
  * spinlock.  The wait also disables interrupts itself: see
  * __rcu_txn_synchronize_resolve().
+ *
+ * See Documentation/litmus-tests/rcu/RCU-txn+steal.litmus.
  */
 DEFINE_STATIC_SRCU_ATOMIC(rcu_txn_resolve_srcu);
 
@@ -197,6 +199,9 @@ EXPORT_SYMBOL_IF_KUNIT(__rcu_txn_synchronize_resolve);
  * The cost of a steal is its wait, with interrupts disabled.  The wait lasts
  * until the resolve sections in flight on every CPU are over.  Steals of
  * several CPUs take turns: see synchronize_srcu_atomic().
+ *
+ * See Documentation/litmus-tests/rcu/RCU-txn+steal.litmus and
+ * RCU-txn+recycle.litmus.
  */
 
 /*
@@ -340,7 +345,8 @@ static void rcu_txn_local_batch_done(struct rcu_head *rcu)
 	/*
 	 * This runs a grace period after the settles of the batch's
 	 * descriptors.  Store-release (D) pairs with the load-acquire (C) of
-	 * rcu_txn_local_reap().
+	 * rcu_txn_local_reap().  The pair orders the plain stores of a reuse
+	 * after this grace period: see RCU-txn+recycle+once-mark.litmus.
 	 */
 	smp_store_release(&b->state, RCU_TXN_BATCH_DONE);
 }
