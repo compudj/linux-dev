@@ -79,8 +79,26 @@ void __rcu_txn_synchronize_resolve(void);
  */
 void __rcu_txn_local_retire(struct rcu_txn_desc *desc);
 
+/*
+ * Count the descriptors of this CPU's pool that no handle holds: free, settled
+ * or in a batch.  Return RCU_TXN_LOCAL_POOL when no handle of this CPU is in
+ * flight.  A lost descriptor, or one in two lists, gives another count.  The
+ * caller must stay on its CPU.
+ */
+unsigned int __rcu_txn_local_count(void);
+
 /* Return the number of steals so far, summed over every CPU. */
 unsigned long __rcu_txn_local_steals(void);
+
+/*
+ * Set a function that every pool calls once it marked a batch queued, before
+ * it calls call_rcu_hurry() on that batch.  The function gets @arg.  It runs
+ * on the pool's CPU, with preemption disabled, in the context that queued the
+ * batch.  Interrupts are as the caller of the pool had them.  A NULL @fn
+ * removes the function.  The call then waits until no CPU still runs it, so
+ * it may sleep.  This exists only with CONFIG_KUNIT.
+ */
+void __rcu_txn_local_set_window_hook(void (*fn)(void *arg), void *arg);
 
 static inline void __rcu_txn_group_init(struct rcu_txn_group *group)
 {
