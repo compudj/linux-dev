@@ -16,6 +16,9 @@
  * another data structure.  An object that is kept in a bucket and in a
  * second structure enters both, or leaves both, in one commit.
  *
+ * It is the counterpart of <linux/rcu_txn_list.h> for hash buckets.  Its
+ * head is one pointer, half the size of a sentinel-node head.
+ *
  * Forward-only readers, and pprev
  * -------------------------------
  * A node's backward link points to the slot that points to the node, not to
@@ -27,7 +30,8 @@
  *
  * Readers walk forward only.  They load pprev only to test
  * rcu_txn_hlist_unhashed().  So each operation has exactly one
- * reader-visible edge: the next slot it re-points.
+ * reader-visible edge: the next slot it re-points.  This is where the hlist
+ * differs from <linux/rcu_txn_list.h>, whose prev is reader-visible.
  *
  * A node in no chain has a NULL pprev, as hlist_unhashed() expects.  This
  * holds for a fresh node after rcu_txn_hlist_node_init().  It also holds for
