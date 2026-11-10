@@ -75,6 +75,10 @@
  * Ordering
  * --------
  * The selector is one word.  It is written once (0 -> 1) and never back.
+ * A descriptor of a pool is reused, and its selector is then set to 0
+ * again.  No reader of the earlier transaction can still reach it by
+ * then: see "Readers and reclaim".  To readers, it is a new object.
+ *
  * Take a reader that loads two slots of one transaction, with the second
  * load ordered after the first.  If the first load resolves to its new
  * target, so does the second.  Over several slots, the reader sees
@@ -130,14 +134,18 @@
  * Once a commit has settled every slot it installed a proxy in, its descriptor
  * can be reclaimed in either of two ways:
  *
- *   - After a grace period, as rcu_txn_commit() does with kfree_rcu().  The
- *     grace period waits for the resolve sections in flight, because each is
- *     an RCU read-side critical section.
+ *   - After a grace period.  rcu_txn_commit() frees an allocated descriptor
+ *     with kfree_rcu().  A local handle's descriptor goes back to its pool.
+ *     The pool reuses it once a callback queued with call_rcu_hurry() ran.  In
+ *     both cases, the grace period waits for the resolve sections in flight,
+ *     because each is an RCU read-side critical section.
  *
  *   - Once __rcu_txn_synchronize_resolve() returns, without a grace period.
  *     It waits for the resolve sections in flight with
  *     synchronize_srcu_atomic().  The sections are short, so this wait spins
- *     and its caller need not sleep.  See lib/rcu_txn.c.
+ *     and its caller need not sleep.  A pool with no free descriptor takes
+ *     back this way its descriptors that still wait for a grace period.  This
+ *     is called a steal.  See "Local transactions" in lib/rcu_txn.c.
  *
  * Allocation
  * ----------
@@ -155,6 +163,10 @@
  * before it takes the lock.  Under a raw spinlock, only the reserve works:
  * the allocator cannot be called there.  On PREEMPT_RT, this also holds
  * under a bit spinlock.
+ *
+ * A transaction of at most RCU_TXN_LOCAL_CAP records that must not fail is
+ * initialized with rcu_txn_init_local() instead.  Its descriptor comes from
+ * its CPU's pool.  See rcu_txn_init_local() in lib/rcu_txn.c for its limits.
  *
  * rcu_txn_commit() and rcu_txn_cancel() allocate nothing, do not sleep, and
  * may be called under a raw or a bit spinlock.
@@ -229,6 +241,16 @@
  *
  *   - test the return value of each record(), and stop at the first failure;
  *   - update its own data only after commit() has returned 0.
+ *
+ * A local handle also enters the OOM state without an allocation.  This
+ * happens in three cases:
+ *
+ *   - a record or a reserve beyond RCU_TXN_LOCAL_CAP;
+ *   - an rcu_txn_init_local() from NMI;
+ *   - an rcu_txn_init_local() on a CPU whose open local handles hold its
+ *     whole pool.
+ *
+ * Each one is a bug of the caller, and warns: see rcu_txn_init_local().
  *
  * Each record carries its own tag: see rcu_txn_record().
  */
@@ -305,6 +327,7 @@ struct rcu_txn {
 	gfp_t gfp;			/* for the descriptor */
 	enum rcu_txn_state state;
 	bool disjoint;			/* declared slot-disjoint */
+	bool local;			/* see rcu_txn_init_local() */
 #ifdef CONFIG_DEBUG_RCU_TXN
 	/* Task and context level that initialized the handle, and drive it. */
 	struct task_struct *owner;
@@ -648,6 +671,12 @@ static inline void rcu_txn_init(struct rcu_txn *t, gfp_t gfp)
 	__rcu_txn_excl_claim(t);
 }
 
+/* A local transaction holds at most this many records. */
+#define RCU_TXN_LOCAL_CAP	8
+
+/* See lib/rcu_txn.c. */
+void rcu_txn_init_local(struct rcu_txn *t);
+
 /*
  * Move the handle's records to a new descriptor holding at least @cap of them.
  * PREPARE only.  Return false if it cannot allocate.  The handle is then in
@@ -693,6 +722,9 @@ static inline bool rcu_txn_reserve(struct rcu_txn *t, unsigned int cap)
 /* Free a descriptor that installed no proxy: see lib/rcu_txn.c. */
 void __rcu_txn_free_desc(struct rcu_txn_desc *desc);
 
+/* Put a local descriptor that installed no proxy back in its pool. */
+void __rcu_txn_local_put(struct rcu_txn_desc *desc);
+
 /*
  * Release the handle's descriptor, if it has one.  None of its proxies was
  * installed, so no grace period is owed.  The free is still deferred: see
@@ -700,13 +732,17 @@ void __rcu_txn_free_desc(struct rcu_txn_desc *desc);
  */
 static inline void __rcu_txn_release_desc(struct rcu_txn *t)
 {
-	if (t->desc)
+	if (!t->desc)
+		return;
+	if (t->local)
+		__rcu_txn_local_put(t->desc);
+	else
 		__rcu_txn_free_desc(t->desc);
 }
 
 /*
  * Mark the handle consumed by commit() or by cancel().  It no longer owns a
- * descriptor.  It must be initialized again before it is reused.
+ * descriptor.  A local handle enables preemption again.
  */
 static inline void __rcu_txn_done(struct rcu_txn *t)
 {
@@ -714,6 +750,8 @@ static inline void __rcu_txn_done(struct rcu_txn *t)
 	t->records = NULL;
 	t->nr = 0;
 	t->state = RCU_TXN_DONE;
+	if (t->local)
+		preempt_enable();
 }
 
 /*
@@ -977,8 +1015,9 @@ static inline bool rcu_txn_record_chain(struct rcu_txn *t, void __rcu **slot,
  * @t: the handle
  *
  * Drop the records.  Nothing is published.  The descriptor is freed as
- * described at __rcu_txn_free_desc(), in lib/rcu_txn.c.  cancel() consumes
- * the handle.
+ * described at __rcu_txn_free_desc(), in lib/rcu_txn.c.  A local handle's
+ * descriptor goes back to its pool instead, and preemption is enabled again.
+ * cancel() consumes the handle.
  *
  * A handle must end in commit() or in cancel().  A handle that is merely
  * dropped leaks its descriptor.  A handle in the OOM state may be cancelled
@@ -1001,11 +1040,13 @@ static inline void rcu_txn_cancel(struct rcu_txn *t)
 }
 
 /*
- * Install, commit and settle the first @nr records of @desc.  Then free @desc
- * after a grace period.  This is the commit of a transaction of two records
- * or more, which installs proxies.
+ * Install, commit and settle the first @nr records of @desc.  Then free
+ * @desc after a grace period.  This is the commit of a transaction of two
+ * records or more, which installs proxies.  If @local, @desc is a local
+ * handle's, and goes back to its pool instead.
  */
-void __rcu_txn_commit_desc(struct rcu_txn_desc *desc, unsigned int nr);
+void __rcu_txn_commit_desc(struct rcu_txn_desc *desc, unsigned int nr,
+			   bool local);
 
 /**
  * rcu_txn_commit() - commit a transaction
@@ -1016,15 +1057,18 @@ void __rcu_txn_commit_desc(struct rcu_txn_desc *desc, unsigned int nr);
  * the whole commit.  An empty transaction publishes nothing.  commit()
  * consumes the handle.
  *
- * The descriptor is always freed with kfree_rcu().  With two or more records,
- * a reader may still hold a proxy until then.
+ * The descriptor is freed with kfree_rcu(), with one record as with several.
+ * A local handle's descriptor goes back to its pool instead.  See
+ * rcu_txn_init_local().
  *
  * Context: The caller excludes other writers of the recorded slots.  Does not
  * sleep, and may be called under a raw or a bit spinlock.  Any context but
  * NMI: it may call kfree_rcu().
  * Return: 0 on success.  -ENOMEM if a reserve() or a record() of this
- * transaction failed: nothing is published then.  -EINVAL, with a warning,
- * if the handle was already consumed.
+ * transaction failed: nothing is published then.  For a local handle, that
+ * is a record beyond RCU_TXN_LOCAL_CAP, or an rcu_txn_init_local() that
+ * found no descriptor.  -EINVAL, with a warning, if the handle was already
+ * consumed.
  */
 static inline int rcu_txn_commit(struct rcu_txn *t)
 {
@@ -1048,7 +1092,7 @@ static inline int rcu_txn_commit(struct rcu_txn *t)
 		}
 		__rcu_txn_release_desc(t);
 	} else {
-		__rcu_txn_commit_desc(t->desc, nr);
+		__rcu_txn_commit_desc(t->desc, nr, t->local);
 	}
 	__rcu_txn_done(t);
 	return 0;
