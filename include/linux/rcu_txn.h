@@ -46,9 +46,11 @@
  * of the reader:
  *
  *   - Install.  The store-release of the tagged proxy into the slot
- *     (rcu_assign_pointer()) pairs with the reader's rcu_dereference() of
- *     that slot.  It orders the writer's earlier stores before the reader's
- *     loads through the proxy.  These earlier stores are:
+ *     (rcu_assign_pointer()) pairs with the load-acquire of that slot in
+ *     __rcu_txn_resolve_slow().  The reader dereferences only the proxy
+ *     that this load returns: see "Readers and reclaim" below.  The pair
+ *     orders the writer's earlier stores before the reader's loads
+ *     through the proxy.  These earlier stores are:
  *       - the record's {old, new, group};
  *       - the selector's initialization to 0;
  *       - the new data being published, which the embedder builds before
@@ -62,8 +64,11 @@
  *     below for what a reader gets from it.
  *
  *   - Settle.  The store-release of the new target into the slot pairs with
- *     the reader's rcu_dereference() of that slot.  This is the usual RCU
- *     publication guarantee, for a reader that finds the new target settled.
+ *     the reader's load that finds this target.  This load is the reader's
+ *     rcu_dereference() of the slot.  When rcu_dereference() found a proxy,
+ *     it is the load-acquire of the slot in __rcu_txn_resolve_slow().  This
+ *     is the usual RCU publication guarantee, for a reader that finds the
+ *     new target settled.
  *
  * A single-record commit installs no proxy: it is the settle store alone.
  *
@@ -99,9 +104,40 @@
  *
  * Readers and reclaim
  * -------------------
- * rcu_txn_commit() reclaims the transaction descriptor with kfree_rcu().  A
- * reader must therefore load a slot and resolve what it loaded within one RCU
- * read-side critical section.
+ * A reader dereferences a proxy only within a resolve section.
+ * rcu_txn_resolve() enters one when the value it is given is a proxy.  Three
+ * rules say what protects the memory that the reader then reads.
+ *
+ * 1. The resolve section protects the descriptor.  The section is an atomic
+ *    SRCU read-side critical section.  It disables interrupts when it begins
+ *    and restores them when it ends.  So it is also an RCU read-side critical
+ *    section of its own.  It does not rely on the one of its caller.  So the
+ *    descriptor is protected whatever the caller does with the value it gets.
+ *    This needs RCU to watch the CPU: a reader must not resolve from the idle
+ *    loop, or from a CPU that RCU sees as offline.  Any other context may
+ *    resolve, NMI included.
+ *
+ * 2. The proxy is loaded and dereferenced within that section.  The section
+ *    loads the slot again and resolves what the slot holds then.  A proxy
+ *    loaded before the section is never dereferenced: it may be stale.  Its
+ *    descriptor may already be reclaimed, and serve another transaction.
+ *
+ * 3. The caller's own RCU read-side critical section protects the target.
+ *    The targets are the embedder's nodes.  The embedder reclaims them after
+ *    a grace period.  So a reader must load a slot and use the target it
+ *    resolves within one RCU read-side critical section.
+ *
+ * Once a commit has settled every slot it installed a proxy in, its descriptor
+ * can be reclaimed in either of two ways:
+ *
+ *   - After a grace period, as rcu_txn_commit() does with kfree_rcu().  The
+ *     grace period waits for the resolve sections in flight, because each is
+ *     an RCU read-side critical section.
+ *
+ *   - Once __rcu_txn_synchronize_resolve() returns, without a grace period.
+ *     It waits for the resolve sections in flight with
+ *     synchronize_srcu_atomic().  The sections are short, so this wait spins
+ *     and its caller need not sleep.  See lib/rcu_txn.c.
  *
  * Allocation
  * ----------
@@ -280,8 +316,8 @@ struct rcu_txn {
  * Reader side
  * ===========
  *
- * A reader loads a transacted slot with rcu_dereference() and passes the value
- * to rcu_txn_resolve().  rcu_txn_dereference() does both.
+ * A reader loads a transacted slot with rcu_dereference() and passes the slot
+ * and the value to rcu_txn_resolve().  rcu_txn_dereference() does both.
  */
 
 /**
@@ -324,41 +360,33 @@ static inline struct rcu_txn_record *__rcu_txn_untag(void *v, unsigned long tag)
 }
 
 /*
- * Resolve a proxy to its current target.
- *
- * @proxy must come from an rcu_dereference() of the slot that holds it.  What
- * orders the loads below is described under "Store-release / load-acquire
- * pairs" at the top of this file.
- *
- * The selector indexes proxy->ptr[] directly, so resolution is an address
- * dependency rather than a conditional branch.
+ * Resolve the value @slot holds, within a resolve section.  See "Readers and
+ * reclaim" above, and lib/rcu_txn.c.  This is out of line because a reader
+ * only gets here while a commit is in flight on the slot.
  */
-static inline void *__rcu_txn_proxy_resolve(const struct rcu_txn_record *proxy)
-{
-	/*
-	 * Load-acquire (A) pairs with the store-release (B) of
-	 * __rcu_txn_group_commit().
-	 */
-	return proxy->ptr[smp_load_acquire(&proxy->group->selector)];
-}
+void *__rcu_txn_resolve_slow(void __rcu **slot, unsigned long tag);
 
 /**
  * rcu_txn_resolve() - resolve a value loaded from a transacted slot
- * @v: value returned by rcu_dereference() on the slot
+ * @slot: the slot
+ * @v: value returned by rcu_dereference() on @slot
  * @tag: the slot's proxy tag
  *
- * Return a plain value as is.  Resolve an installed proxy through its flip
- * group's selector.  It resolves to the slot's old target until the flip,
- * and to its new target from then on.
+ * Return a plain value as is.  For an installed proxy, load @slot again within
+ * a resolve section, and resolve what it holds then.  A proxy gives the slot's
+ * old target before the flip, and its new target after it.  A target settled
+ * in the meantime is returned as is.  See the top of this file.
  *
- * Context: RCU read-side critical section, the one @v was loaded in.
+ * Context: RCU read-side critical section, the one @v was loaded in.  Any
+ * context, NMI included.
  * Return: the slot's target.
  */
-static inline void *rcu_txn_resolve(void *v, unsigned long tag)
+static inline void *rcu_txn_resolve(void __rcu **slot, void *v,
+				    unsigned long tag)
 {
 	if (likely(!rcu_txn_is_proxy(v, tag)))
 		return v;
-	return __rcu_txn_proxy_resolve(__rcu_txn_untag(v, tag));
+	return __rcu_txn_resolve_slow(slot, tag);
 }
 
 /**
@@ -372,9 +400,11 @@ static inline void *rcu_txn_resolve(void *v, unsigned long tag)
  */
 #define rcu_txn_dereference_check(p, tag, c)				\
 ({									\
-	void *__rcu_txn_v = rcu_dereference_check(p, c);		\
+	void __rcu **__rcu_txn_s = rcu_txn_slot(&(p));			\
+	void *__rcu_txn_v = rcu_dereference_check(*__rcu_txn_s, c);	\
 									\
-	(typeof(*(p)) __force __kernel *)rcu_txn_resolve(__rcu_txn_v, tag); \
+	__rcu_txn_v = rcu_txn_resolve(__rcu_txn_s, __rcu_txn_v, tag);	\
+	(typeof(*(p)) __force __kernel *)__rcu_txn_v;			\
 })
 
 /**
@@ -418,7 +448,7 @@ static inline void *rcu_txn_resolve(void *v, unsigned long tag)
 			 "suspicious rcu_txn_dereference_acquire() usage"); \
 	/* Order the reader's later loads after this one. */		\
 	__rcu_txn_v = unrcu_pointer(smp_load_acquire(__rcu_txn_s));	\
-	__rcu_txn_v = rcu_txn_resolve(__rcu_txn_v, tag);		\
+	__rcu_txn_v = rcu_txn_resolve(__rcu_txn_s, __rcu_txn_v, tag);	\
 	(typeof(*(p)) __force __kernel *)__rcu_txn_v;			\
 })
 
@@ -467,7 +497,11 @@ static inline void __rcu_txn_record_set(struct rcu_txn_record *r,
  */
 static inline void __rcu_txn_record_settle(struct rcu_txn_record *r)
 {
-	/* Store-release of slot pairs with rcu_dereference(). */
+	/*
+	 * Store-release of slot pairs with the reader's load that finds the
+	 * target: rcu_dereference(), or the load-acquire of the slot in
+	 * __rcu_txn_resolve_slow().
+	 */
 	rcu_assign_pointer(*r->slot, r->ptr[1]);
 }
 
