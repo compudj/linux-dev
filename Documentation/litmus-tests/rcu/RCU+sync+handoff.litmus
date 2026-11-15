@@ -1,0 +1,55 @@
+C RCU+sync+handoff
+
+(*
+ * Result: Never
+ *
+ * This litmus test demonstrates that a plain load in an RCU read-side
+ * critical section does not race with a plain store that follows a grace
+ * period, when the store is done by another process than the one that
+ * waited for the grace period.
+ *
+ * P0 removes x from the pointer y and waits for a grace period.  Then it
+ * sets a mark with a store-release.  P2 loads the mark with a load-acquire.
+ * If it finds the mark set, it stores to x.  An RCU callback that marks an
+ * object reusable, and another CPU that reuses it, follow this pattern.
+ *
+ * P1 loads x through the pointer with a plain load.  rcu_read_unlock()
+ * bounds this load, as a release does.  If P1 found x in y, the grace
+ * period ends after its rcu_read_unlock(), and so after its load of x.
+ *)
+
+{
+int x = 1;
+int *y = &x;
+int z = 1;
+int done = 0;
+}
+
+P0(int *z, int **y, int *done)
+{
+	rcu_assign_pointer(*y, z);
+	synchronize_rcu();
+	smp_store_release(done, 1);
+}
+
+P1(int **y)
+{
+	int *r0;
+	int r1;
+
+	rcu_read_lock();
+	r0 = rcu_dereference(*y);
+	r1 = *r0;
+	rcu_read_unlock();
+}
+
+P2(int *x, int *done)
+{
+	int r0;
+
+	r0 = smp_load_acquire(done);
+	if (r0)
+		*x = 0;
+}
+
+exists (1:r0=x /\ 1:r1=0)

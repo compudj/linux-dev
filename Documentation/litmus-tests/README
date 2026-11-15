@@ -78,3 +78,8 @@ RCU+sync+read.litmus
 RCU+sync+free.litmus
     Both the above litmus tests demonstrate the RCU grace period guarantee
     that an RCU read-side critical section can never span a grace period.
+
+RCU+sync+handoff.litmus
+    Demonstrates that a plain load in an RCU read-side critical section
+    does not race with a plain store that follows a grace period, when
+    another process than the one that waited does the store.
